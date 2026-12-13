@@ -80,15 +80,58 @@ output = dict(steps=len(rows)-1, rolling_steps=mode_counts.get("1",0),
     at_goal=report["status"]=="ARRIVED", distance_m=float(np.linalg.norm(np.diff(pos,axis=0),axis=1).sum()))
 if controller and "flowbox_source" in controller[0]:
     counts = {"route": 0, "rolling": 0, "none": 0}
+    post_field = report.get("directional") and "anchor_event" in controller[0]
+    if post_field:
+        counts.update(field_exit=0, field_arc=0)
     for row in controller:
         mode = int(row["mode"])
-        expected = {1: "rolling", 2: "route", 7: "route", 3: "none",
-                    4: "none", 5: "none", 9: "none"}[mode]
-        assert row["flowbox_source"] == expected
-        assert bool(int(row["flowbox_valid"])) == (expected != "none")
+        source = row["flowbox_source"]
+        if post_field and mode in (2, 7):
+            assert source in ("field_exit", "field_arc")
+            assert row["anchor_event"] in ("reset", "continued", "held")
+            assert (row["anchor_event"] == "held") == (not int(row["field_attempted"]))
+            directions = np.array([float(row[k]) for k in ("intent_az_rad", "intent_el_rad",
+                                                            "field_az_rad", "field_el_rad", "transverse_rad")])
+            assert np.isfinite(directions).all()
+            if source == "field_exit":
+                # Compare on the sphere, including equivalent azimuths at the poles.
+                da, de = directions[2:4] - directions[:2]
+                hav = np.sin(de/2)**2 + np.cos(directions[1])*np.cos(directions[3])*np.sin(da/2)**2
+                assert hav < 1e-10 and directions[4] == 0.
+            else:
+                assert mode == 2 and abs(directions[4]) <= np.pi/2
+                assert float(row["flowbox_normal_m"]) == float(row["flowbox_binormal_m"]) == 0.
+        else:
+            assert source == {1: "rolling", 2: "route", 7: "route", 3: "none",
+                              4: "none", 5: "none", 9: "none"}[mode]
+        assert bool(int(row["flowbox_valid"])) == (source != "none")
         assert np.isfinite([float(row[k]) for k in ("flowbox_normal_m", "flowbox_binormal_m")]).all()
-        counts[expected] += 1
+        counts[source] += 1
     output["applied_flowbox_steps"] = counts
+if controller and "cam0_worker" in controller[0]:
+    assists = [0]*4
+    for row in controller:
+        workers = [int(row[f"cam{c}_worker"]) for c in range(4)]
+        if workers == [-1]*4:
+            assert int(row["mode"]) in (3,4,5)
+            continue
+        starts = [int(row[f"cam{c}_start_ns"]) for c in range(4)]
+        ends = [int(row[f"cam{c}_end_ns"]) for c in range(4)]
+        posts = [int(row[f"cam{c}_post_end_ns"]) for c in range(4)]
+        # A worker can enter before its sem_post returns, but not before
+        # the preceding camera has been dispatched.
+        pool = int(row["pool_ns"])
+        for c,worker in enumerate(workers):
+            assert 0 <= worker < 4 and workers[worker] == worker
+            previous = posts[c-1] if c else 0
+            assert previous <= posts[c] <= pool and previous <= starts[c] <= ends[c] <= pool
+            if worker != c:
+                assert ends[worker] <= starts[c]
+                assists[c] += 1
+        for worker in set(workers):
+            tasks = sorted((starts[c],ends[c]) for c in range(4) if workers[c] == worker)
+            assert all(a[1] <= b[0] for a,b in zip(tasks,tasks[1:]))
+    output["assisted_camera_tasks"] = assists
 if report.get("directional"):
     headings = {"grid_harmonic": 0, "reused_grid_harmonic": 0, "local_harmonic": 0, "none": 0}
     for i, row in enumerate(controller):

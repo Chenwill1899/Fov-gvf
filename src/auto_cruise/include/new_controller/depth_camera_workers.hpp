@@ -1,6 +1,7 @@
 #pragma once
 #include "new_controller/depth_input.hpp"
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <exception>
 #include <fstream>
@@ -29,6 +30,13 @@ class CameraSignal {
     while (sem_wait(&value_) != 0) {
       if (errno != EINTR) std::terminate();
     }
+  }
+  bool try_wait() noexcept {
+    while (sem_trywait(&value_) != 0) {
+      if (errno == EAGAIN) return false;
+      if (errno != EINTR) std::terminate();
+    }
+    return true;
   }
  private:
   sem_t value_;
@@ -73,7 +81,11 @@ class CameraWorkerPool {
   }
   void run(DepthFrame &frame,uint32_t phase) {
     frame_=&frame;phase_=phase;
-    for (auto &worker : signals_) worker.ready.post();
+    for (unsigned c=0; c<signals_.size(); ++c) {
+      signals_[c].ready.post();
+      posted_ns_[c]=std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
     for (auto &worker : signals_) worker.complete.wait();
     // Join the entire group even when one camera fails.
     for (const auto &worker : signals_)
@@ -86,6 +98,9 @@ class CameraWorkerPool {
     for(auto &thread:threads_) if(thread.joinable()) thread.join();
   }
   const std::array<int,4> &cpus() const noexcept {return cpus_;}
+  // Read by the coordinator only after all four completion signals.
+  unsigned executor(unsigned camera) const noexcept {return signals_[camera].executor;}
+  int64_t posted_ns(unsigned camera) const noexcept {return posted_ns_[camera];}
   const std::array<int,4> &affinity_errors() const noexcept {return affinity_errors_;}
   const std::array<int,4> &scheduler_errors() const noexcept {return scheduler_errors_;}
   // Change only this pool's already initialized, idle camera threads.
@@ -112,6 +127,13 @@ class CameraWorkerPool {
   const std::array<int,4> &policies() const noexcept {return policies_;}
   const std::array<int,4> &priorities() const noexcept {return priorities_;}
  private:
+  void execute(unsigned camera,unsigned executor) noexcept {
+    auto &job=signals_[camera];
+    job.executor=executor;
+    job.error=nullptr;
+    try { task_(owner_,camera,phase_,*frame_); }
+    catch (...) { job.error=std::current_exception(); }
+  }
   void loop(uint32_t camera) {
     const std::string name="depth_cam"+std::to_string(camera);pthread_setname_np(pthread_self(),name.c_str());
     cpu_set_t mask;CPU_ZERO(&mask);CPU_SET(cpus_[camera],&mask);
@@ -125,9 +147,18 @@ class CameraWorkerPool {
     for(;;) {
       worker.ready.wait();
       if(stopping_) return;
-      worker.error=nullptr;
-      try { task_(owner_,camera,phase_,*frame_); }
-      catch (...) { worker.error=std::current_exception(); }
+      execute(camera,camera);
+      // The ready token grants exclusive ownership of this frame's camera.
+      // A worker which finishes early can cover a peer not yet scheduled.
+      // Probe each peer only once. Never take a task already in progress.
+      for (unsigned i=1;i<signals_.size();++i) {
+        const unsigned other=(camera+i)%signals_.size();
+        if (!signals_[other].ready.try_wait()) continue;
+        execute(other,camera);
+        signals_[other].complete.post();
+      }
+      // Keep our own completion outstanding throughout the scan. This
+      // prevents the caller publishing the next frame or a stop token early.
       worker.complete.post();
     }
   }
@@ -137,8 +168,10 @@ class CameraWorkerPool {
   struct alignas(64) Signals {
     CameraSignal ready, complete;
     std::exception_ptr error;
+    unsigned executor=0;
   };
   std::array<Signals,4> signals_;
+  std::array<int64_t,4> posted_ns_{};
   std::mutex mutex_;std::condition_variable done_;
   void *owner_=nullptr;Task task_=nullptr;DepthFrame *frame_=nullptr;
   uint32_t phase_=0,pending_=0;

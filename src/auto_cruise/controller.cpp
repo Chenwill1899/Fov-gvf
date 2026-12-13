@@ -34,6 +34,7 @@ struct Flight {
   DirectionField direction_field=DirectionField::Missing;
   Radial field_origin{};
   Bearing field_goal{};
+  Bearing cap_anchor{},reference_bearing{};
   double field_yaw=0.;
   uint32_t field_cursor=0;
   Radial expected_position{}, expected_velocity{};
@@ -48,7 +49,10 @@ struct Flight {
     pipeline.configure(cal,w,h,id,true);
     image_rig.configure(pipeline.builder().local_geometry());
     pipeline.allocate(*incoming);
-    log<<"step,mode,rolling_reason,rolling_tracking,field_attempted,angular_ready,spatial_ready,reference_commit,history,planning_ns,certification_ns,control_ns,group,command_x,command_y,command_z,step_compute_ns,prepare7_ns,steer7_ns,curve7_ns,stop7_ns,pre_ns,pool_ns,cam_wall_ns,cam_cpu_ns,cam_project_ns,cam_compress_ns,cam_repair_ns,field_ns,spatial_ns,occupancy_ns,cruise_requested,cruise_check,terminal_demand,refine_attempts,refine_clear,field_component_ns,coarse_domain_ns,fine_domain_ns,fine_solve_ns,field_curve_ns,index_merge_ns,local_merge_ns,cam0_start_ns,cam0_end_ns,cam1_start_ns,cam1_end_ns,cam2_start_ns,cam2_end_ns,cam3_start_ns,cam3_end_ns,flowbox_valid,flowbox_normal_m,flowbox_binormal_m,flowbox_source,directional,field_heading_used,curve_points,required_travel_m,certified_travel_m,heading_source,grid_request_reason\n";
+    log<<"step,mode,rolling_reason,rolling_tracking,field_attempted,angular_ready,spatial_ready,reference_commit,history,planning_ns,certification_ns,control_ns,group,command_x,command_y,command_z,step_compute_ns,prepare7_ns,steer7_ns,curve7_ns,stop7_ns,pre_ns,pool_ns,cam_wall_ns,cam_cpu_ns,cam_project_ns,cam_compress_ns,cam_repair_ns,field_ns,spatial_ns,occupancy_ns,cruise_requested,cruise_check,terminal_demand,refine_attempts,refine_clear,field_component_ns,coarse_domain_ns,fine_domain_ns,fine_solve_ns,field_curve_ns,index_merge_ns,local_merge_ns,cam0_start_ns,cam0_end_ns,cam1_start_ns,cam1_end_ns,cam2_start_ns,cam2_end_ns,cam3_start_ns,cam3_end_ns,flowbox_valid,flowbox_normal_m,flowbox_binormal_m,flowbox_source,directional,field_heading_used,curve_points,required_travel_m,certified_travel_m,heading_source,grid_request_reason,"
+          "intent_az_rad,intent_el_rad,field_az_rad,field_el_rad,transverse_rad,anchor_event";
+    for(unsigned c=0;c<4;++c)log<<",cam"<<c<<"_post_end_ns,cam"<<c<<"_worker";
+    log<<'\n';
   }
 
   bool read(uint64_t id,const BodyState &state) {
@@ -102,30 +106,29 @@ struct Flight {
 
   struct DirectionTrace {
     double required_travel=0.,certified_travel=0.;
-    int64_t prepare_ns=0,certification_ns=0,first_pre_ns=0;
+    int64_t prepare_ns=0,certification_ns=0,first_pre_ns=0,first_field_ns=0;
     std::string_view source="none",request_reason="none";
+    std::string_view feedback="none",anchor_event="none";
+    PositionFlowBox::Coordinates coordinates{};
+    Bearing field_heading{};
+    double transverse_rad=0.;
   };
 
   DirectionTrace direction_step(int64_t now,Radial p,Radial velocity,double yaw,
-                                const CruiseRoute::Tracking &route,bool cruise,double guide_speed,
+                                const CruiseRoute::Reference &intent,bool cruise,double guide_speed,
                                 bool approaching,double remaining,bool inherited_brake) {
     DirectionTrace trace;
     const auto begin=field_now_ns();
     const double speed=velocity.r;
-    CruiseRoute::Actuation preferred{};
     const double target_speed=approaching?
       std::min(guide_speed,std::sqrt(2.*acceleration*std::max(0.,remaining-.22))):guide_speed;
     const double nominal=cruise?speed_limit:std::max(0.,speed+std::clamp(target_speed-speed,-acceleration*dt,acceleration*dt));
-    Bearing goal=route.tangent;
-    if(cruise){
-      preferred=trial_route.cruise_command({p,velocity,old_command,old_omega},route);
-      goal=preferred.v.dir;
-    }else if(route.valid && nominal>0.){
-      goal=route.box.guidance(route.coordinates,velocity,nominal,NavigationConfig::lateral_gain_per_s,false).desired;
-    }
+    const Bearing goal=intent.derivative.dir;
+    const bool valid_goal=intent.derivative.r>=1e-8;
+    const Bearing current=speed>1e-9?velocity.dir:goal;
     const Bearing goal_body{spherical::wrap(goal.az-yaw),goal.el};
     const double turn_budget=std::min(6.667,80./std::max(1.,speed))*dt;
-    const bool moving=nominal>0. && route.valid;
+    const bool moving=nominal>0. && valid_goal;
     if(moving){
       if(direction_field==DirectionField::Missing)trace.request_reason="initial";
       else if(spherical::angle(field_goal,goal)>RollingNavigator::intent_change_rad)trace.request_reason="intent";
@@ -133,7 +136,12 @@ struct Flight {
         trace.request_reason="range";
     }
     const bool initial_request=trace.request_reason!="none";
-    const auto &angular=pipeline.angular_step(*incoming,now,p,velocity,goal_body,route.valid,initial_request);
+    std::optional<Bearing> continuation;
+    if(trace.request_reason=="range" &&
+       spherical::angle(reference_bearing,current)<=HarmonicConfig{}.max_step_deg*direction_pi/180.)
+      continuation=reference_bearing;
+    const auto &angular=pipeline.angular_step(*incoming,now,p,velocity,goal_body,valid_goal,
+                                              initial_request,continuation);
     trace.prepare_ns=field_now_ns()-begin;
     auto certify=[&](Radial v,double radius=tube){
       trace.required_travel=required_free_travel(v.r);
@@ -143,12 +151,37 @@ struct Flight {
       trace.certified_travel=clear?trace.required_travel:0.;
       return clear;
     };
-    auto apply_heading=[&](Bearing world,std::string_view source){
-      const bool use_cruise=cruise && spherical::angle(world,goal)<1e-9;
+    auto apply_heading=[&](Bearing anchor,Bearing world,std::string_view source,bool exit){
+      // Only an accepted exit aligned with the raw intent can use the
+      // route's metric section. During a detour the selected arc owns
+      // the transverse coordinate, so route error cannot steer through a wall.
+      const bool local=source=="local_harmonic";
+      const bool use_cruise=cruise && exit;
+      PositionFlowBox::Coordinates coordinates{};
+      CruiseRoute::Actuation preferred{};
+      Bearing desired=world,projection=world;
+      double error=0.;
+      if(exit){
+        const auto section=CruiseRoute::section(p,intent,world);
+        if(!section.valid)return false;
+        coordinates=section.coordinates;
+        if(use_cruise){
+          preferred=trial_route.cruise_command({p,velocity,old_command,old_omega},section);
+          desired=preferred.v.dir;
+        }else{
+          desired=section.box.guidance(coordinates,velocity,nominal,NavigationConfig::lateral_gain_per_s,false).desired;
+        }
+      }else{
+        const auto turn=track_field_arc(anchor,world,current,turn_budget);
+        if(!turn)return false;
+        desired=turn->heading;
+        projection=turn->projection;
+        error=turn->transverse_rad;
+      }
       Radial input{},omega{};
       if(use_cruise){input=preferred.u;omega=preferred.w;}
       else{
-        const Radial next{steer(velocity,world,turn_budget),nominal};
+        const Radial next{steer(velocity,desired,turn_budget),nominal};
         const auto requested=add(velocity,add(next,velocity,-1.),1./beta);
         input=limit(add(old_command,limit(add(requested,old_command,-1.),
                       NavigationConfig::compensation_slew_limit_mps2*dt)),NavigationConfig::compensation_input_limit_mps);
@@ -161,49 +194,91 @@ struct Flight {
                              NavigationConfig::heading_acceleration_limit_rad_s2) || distance(applied,preferred.v)>=1e-8)))
         return false;
       double radius=tube;
-      if(source=="local_harmonic"){
-        const auto start_dir=speed>1e-9?velocity.dir:world;
-        const double span=spherical::angle(start_dir,world);
+      if(local){
+        const auto start_dir=current;
+        const double span=spherical::angle(start_dir,steer(velocity,desired,turn_budget));
         if(span>=spherical::pi/2.)return false;
         // Both the spherical cap and the applied stop ray must fit. For
         // any q in cap(start_dir,span), angle(q,applied) <= span+offset.
         const double offset=spherical::angle(start_dir,applied.dir);
         radius+=2.*required_free_travel(applied.r)*std::sin(.5*std::min(spherical::pi,span+offset));
+      }else{
+        const auto &fine=pipeline.field().fine;
+        const auto relative=[&](Bearing q){return Bearing{spherical::wrap(q.az-field_yaw),q.el};};
+        CurveEvidence evidence;
+        if(!angular_arc_clear(fine.layout,fine,relative(current),relative(applied.dir),evidence))return false;
       }
       if(!certify(applied,radius))return false;
       decision=use_cruise?7:2;old_command=input;old_omega=omega;
       trace.source=source;
+      trace.feedback=exit?"field_exit":"field_arc";
+      trace.coordinates=coordinates;
+      trace.field_heading=world;
+      trace.transverse_rad=error;
+      reference_bearing=projection;
       return true;
     };
-    bool local_tried=false;
-    auto local_heading=[&](){
-      local_tried=true;
-      return apply_heading(cruise?goal:steer(velocity,goal,turn_budget),"local_harmonic");
+    auto local_heading=[&](Bearing anchor){
+      // The analytic cap has a great-circle streamline through the
+      // stored anchor. Hold its axis until the next field refresh.
+      const bool exit=spherical::angle(current,goal)<=HarmonicConfig{}.boundary_cap_deg*direction_pi/180.;
+      return apply_heading(anchor,exit?goal:field_goal,"local_harmonic",exit);
+    };
+    auto grid_heading=[&](Bearing heading,std::string_view source){
+      const auto &field=pipeline.field();
+      const auto &sample=field.curve[field_cursor];
+      CurveEvidence evidence;
+      if(!angular_arc_clear(field.fine.layout,field.fine,{sample.alpha,sample.beta},heading,evidence))
+        return false;
+      const Bearing anchor{spherical::wrap(sample.alpha+field_yaw),sample.beta};
+      const Bearing world{spherical::wrap(heading.az+field_yaw),heading.el};
+      const bool exit=field_cursor+1==field.curve_size && spherical::angle(world,goal)<1e-9;
+      return apply_heading(anchor,world,source,exit);
     };
     if(moving && angular.input_ready){
       if(!initial_request){
         if(direction_field==DirectionField::Grid){
           const auto relative=[&](Bearing q){return Bearing{spherical::wrap(q.az-field_yaw),q.el};};
-          const auto heading=continue_field_heading(pipeline.field(),relative(speed>1e-9?velocity.dir:goal),
+          const auto heading=continue_field_heading(pipeline.field(),relative(current),
                                                     relative(goal),turn_budget,field_cursor);
           if(!heading)trace.request_reason="curve";
-          else if(!apply_heading({spherical::wrap(heading->az+field_yaw),heading->el},"reused_grid_harmonic"))
+          else if(!grid_heading(*heading,"reused_grid_harmonic"))
             trace.request_reason="clearance_or_limits";
-        }else if(!local_heading())trace.request_reason="clearance_or_limits";
+        }else if(!local_heading(cap_anchor))trace.request_reason="clearance_or_limits";
+        if(decision)trace.anchor_event="held";
         if(!decision){
           const auto before=field_now_ns();
           trace.first_pre_ns=angular.preprocessing_ns;
-          pipeline.angular_step(*incoming,now,p,velocity,goal_body,route.valid,true);
+          pipeline.angular_step(*incoming,now,p,velocity,goal_body,valid_goal,true);
           trace.prepare_ns+=field_now_ns()-before;
         }
       }
       if(!decision){
         field_origin=p;field_goal=goal;field_yaw=yaw;field_cursor=0;
-        const auto heading=angular.angular_ready?field_step_heading(pipeline.field(),goal_body,turn_budget):std::nullopt;
-        if(heading && apply_heading({spherical::wrap(heading->az+yaw),heading->el},"grid_harmonic")){
+        auto accept_grid=[&](){
+          if(!angular.angular_ready)return false;
+          const auto heading=field_step_heading(pipeline.field(),goal_body,turn_budget);
+          return heading && grid_heading(*heading,"grid_harmonic");
+        };
+        bool accepted=accept_grid();
+        if(!accepted && continuation && spherical::angle(*continuation,current)>1e-9){
+          // The previous streamline cannot attach in the new observation.
+          // Re-anchor at the measured bearing using the same four images.
+          continuation.reset();
+          const auto before=field_now_ns();
+          trace.first_pre_ns=angular.preprocessing_ns;
+          trace.first_field_ns=angular.field_ns;
+          pipeline.angular_step(*incoming,now,p,velocity,goal_body,valid_goal,true);
+          trace.prepare_ns+=field_now_ns()-before;
+          accepted=accept_grid();
+        }
+        if(accepted){
           direction_field=DirectionField::Grid;
-        }else if(!local_tried && angular.input_ready && local_heading()){
+          trace.anchor_event=continuation?"continued":"reset";
+        }else if(angular.input_ready && local_heading(current)){
+          cap_anchor=current;
           direction_field=DirectionField::LocalCap;
+          trace.anchor_event="reset";
         }
       }
     }
@@ -226,9 +301,12 @@ struct Flight {
     // Current packets share the guide station already measured by RouteIntent.
     // Older radial and Cartesian packets carry only the visibility probe.
     const double progress=route_station?*route_station:trial_route.project(p,trial_route.current_segment);
-    const auto route=trial_route.tracking(p,progress,final_target);
-    const Bearing desired_body{spherical::wrap(route.tangent.az-yaw),route.tangent.el};
-    const bool has_direction=route.valid;
+    const auto intent=trial_route.intent(p,progress,final_target);
+    const auto tangent=intent.derivative.dir;
+    std::optional<CruiseRoute::Tracking> legacy;
+    if(!directional)legacy=CruiseRoute::section(p,intent,tangent);
+    const Bearing desired_body{spherical::wrap(tangent.az-yaw),tangent.el};
+    const bool has_direction=directional?intent.derivative.r>=1e-8:legacy->valid;
     const auto &geometry=pipeline.builder().local_geometry();
     incoming->prepare(geometry,image_rig,p,yaw);
     auto cached_clear=[&](Radial center,double radius){
@@ -300,16 +378,17 @@ struct Flight {
     PositionFlowBox::Coordinates accepted_coordinates{};
     std::string_view source="none";
     const bool at_cruise=speed>=speed_limit-FixedReferenceTracker::attachment_speed_tolerance_mps&&!approaching;
-    const bool request=at_cruise && speed>=speed_limit-.001 && route.valid;
+    const bool request=at_cruise && speed>=speed_limit-.001 && has_direction;
     enum Check { Idle, Accepted, FrameUnavailable, LookaheadUnobserved, Dynamics, Prefix, Stop };
     Check check=Idle;
     DirectionTrace trace;
     if(directional){
-      trace=direction_step(now,p,velocity,yaw,route,request,guide_speed,approaching,remaining,inherited_brake);
+      trace=direction_step(now,p,velocity,yaw,intent,request,guide_speed,approaching,remaining,inherited_brake);
       prepare=trace.prepare_ns;stop=trace.certification_ns;
-      if(decision==7 || decision==2){source="route";accepted_coordinates=route.coordinates;}
+      source=trace.feedback;accepted_coordinates=trace.coordinates;
       check=decision==7?Accepted:Idle;
     }else if(request){
+      const auto &route=*legacy;
       const auto &ob=pipeline.process(*incoming,now,p,velocity,desired_body,has_direction,false);
       prepare=field_now_ns()-t0;
       check=Accepted;
@@ -374,7 +453,8 @@ struct Flight {
       pipeline.process(*incoming,now,p,velocity,desired_body,has_direction,group%10==1);
     }
 
-    if(decision==0) {
+    if(!directional && decision==0) {
+      const auto &route=*legacy;
       pipeline.interlock();
       const auto &plan=pipeline.output();
       const double desired_speed=approaching?
@@ -453,19 +533,25 @@ struct Flight {
        <<incoming->identity.group<<','<<command_wire[0]<<','<<command_wire[1]<<','<<command_wire[2]<<','<<elapsed<<','<<prepare<<','<<steering<<','<<curve<<','<<stop
        <<','<<plan.preprocessing_ns+trace.first_pre_ns<<','<<oi.camera_work_ns<<','<<trial_cam_wall[camera]<<','<<trial_cam_cpu[camera]
        <<','<<oi.projection_ns[camera]<<','<<oi.compression_ns[camera]<<','<<depth.repair_ns[camera]
-       <<','<<plan.field_ns<<','<<plan.spatial_ns<<','<<plan.occupancy_ns<<','<<request<<','<<int(check)<<','<<approaching<<','<<refine_attempts<<','<<refine_clear;
+       <<','<<plan.field_ns+trace.first_field_ns<<','<<plan.spatial_ns<<','<<plan.occupancy_ns<<','<<request<<','<<int(check)<<','<<approaching<<','<<refine_attempts<<','<<refine_clear;
     const auto &f=pipeline.field();
     for(auto phase:{f.component_ns,f.coarse.domain_ns,f.fine.domain_ns,f.fine.solve_ns,f.curve_ns})
       log<<','<<(plan.field_attempted?phase:0);
     log<<','<<oi.merge_ns<<','<<depth.local.merge_ns;
+    const bool measured=oi.ready && oi.sequence==depth.sequence && oi.stamp_ns==depth.t_ns;
     for(unsigned c=0;c<4;++c){
-      const bool measured=oi.ready && oi.sequence==depth.sequence && oi.stamp_ns==depth.t_ns;
       log<<','<<(measured?pipeline.builder().task_start_offset_ns(c):0)
          <<','<<(measured?pipeline.builder().task_end_offset_ns(c):0);
     }
     log<<','<<(source!="none")<<','<<accepted_coordinates.normal_m<<','<<accepted_coordinates.binormal_m<<','<<source
        <<','<<directional<<','<<(trace.source!="none")<<','<<(plan.angular_ready?f.curve_size:0)
-       <<','<<trace.required_travel<<','<<trace.certified_travel<<','<<trace.source<<','<<trace.request_reason<<'\n';
+       <<','<<trace.required_travel<<','<<trace.certified_travel<<','<<trace.source<<','<<trace.request_reason
+       <<','<<tangent.az<<','<<tangent.el<<','<<trace.field_heading.az<<','<<trace.field_heading.el
+       <<','<<trace.transverse_rad<<','<<trace.anchor_event;
+    for(unsigned c=0;c<4;++c)
+      log<<','<<(measured?pipeline.builder().post_end_offset_ns(c):0)
+         <<','<<(measured?pipeline.builder().task_executor(c):-1);
+    log<<'\n';
     retain();
     return command_wire;
   }

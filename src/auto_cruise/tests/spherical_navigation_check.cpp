@@ -1,6 +1,7 @@
 #include "../directional_guidance.hpp"
 #include <iostream>
 #include <filesystem>
+#include <sstream>
 #include "new_controller/navigation_io.hpp"
 #include "new_controller/spherical_navigation.hpp"
 
@@ -49,6 +50,44 @@ static void check_position_flowbox(){
   require(polar.coordinates(offset,a)&&canonical.coordinates(sp::from_xyz(.11,.07,0.),b)&&
           std::abs(a.normal_m-b.normal_m)<2e-12 && std::abs(a.phase_m-b.phase_m)<2e-12 &&
           std::abs(a.binormal_m)<2e-12,"rotated frame including pole");
+}
+
+static void check_post_field_feedback(){
+  // Parallel positions must have identical field goals, but opposite
+  // cross-track corrections once the field has returned a clear exit.
+  cruise::CruiseRoute route;
+  std::stringstream line("x,y,z\n0,0,0\n10,0,0\n");
+  route.load(line);
+  for(double side:{-1.,1.}){
+    const auto position=sp::from_xyz(2.,side*.08,0.);
+    const auto intent=route.intent(position,2.,false);
+    require(sp::angle(intent.derivative.dir,{})<1e-12,"position feedback leaked into field goal");
+    const auto section=route.section(position,intent,intent.derivative.dir);
+    const auto command=section.box.guidance(section.coordinates,{{},12.},12.,2.,false);
+    require(section.valid && side*command.desired.az<0.,"missing post-exit position correction");
+  }
+
+  // Displace the measured direction to both sides of a fixed equatorial
+  // streamline across the longitude seam. Re-anchoring at the measurement
+  // on every tick would make the transverse error identically zero.
+  const sp::Bearing anchor{3.10,0.},exit{-2.7,0.};
+  for(double side:{-1.,1.}){
+    sp::Bearing measured{3.13,side*.01};
+    for(int i=0;i<20;++i){
+      const auto turn=cruise::track_field_arc(anchor,exit,measured,.01);
+      require(turn && std::abs(turn->transverse_rad-measured.el)<1e-12,"signed angular error");
+      require(std::abs(turn->projection.el)<1e-12 && sp::angle(measured,turn->heading)<=.01+1e-12,
+              "field projection or turn budget");
+      require(std::abs(turn->heading.el)<std::abs(measured.el) &&
+              sp::wrap(turn->heading.az-measured.az)>0.,"flow must advance and attract");
+      measured=turn->heading;
+    }
+    require(std::abs(measured.el)<.0013,"angular disturbance did not decay");
+  }
+  require(!cruise::track_field_arc({}, {sp::pi,0.}, {},.01),"antipodal arc accepted");
+  require(!cruise::track_field_arc({}, {.2,0.}, {0.,sp::pi/2.},.01),"singular chart accepted");
+  const auto hold=cruise::track_field_arc(anchor,anchor,anchor,.01);
+  require(hold && sp::angle(hold->heading,anchor)<1e-12,"degenerate exit");
 }
 
 static void check_field() {
@@ -211,6 +250,13 @@ static void check_pipeline(const std::filesystem::path &fixture) {
   const auto replan=pipeline.angular_step(o,o.depth.t_ns,position,velocity,{.42,.09},true,true);
   require(replan.angular_ready && replan.field_attempted && !replan.spatial_enabled && !replan.spatial_ready &&
           replan.spatial_ns==0 && pipeline.builder().builds()==raw_builds,"replan on fresh images without rereading cameras");
+  const sp::Bearing anchor{.004,-.002};
+  const auto &renewed=pipeline.angular_step(o,o.depth.t_ns,position,velocity,{.42,.09},true,true,anchor);
+  require(renewed.angular_ready && !renewed.spatial_ready && pipeline.field().curve_size>1 &&
+          sp::angle(pipeline.field().intent.bearings->start,anchor)<1e-12 &&
+          sp::angle(pipeline.field().intent.bearings->goal,{.42,.09})<1e-12,"refresh lost previous anchor or changed intent");
+  pipeline.angular_step(o,o.depth.t_ns,position,velocity,{.42,.09},true,true);
+  require(sp::angle(pipeline.field().intent.bearings->start,velocity.dir)<1e-12,"reset lost measured direction");
   require(std::abs(cruise::required_free_travel(12.)-.60)<1e-12,"execution and braking travel");
   for(int i=1;i<=15;++i){
     packet(o,i+1,(i+1)*BaseConfig::period_ns);
@@ -284,7 +330,7 @@ static void check_pipeline(const std::filesystem::path &fixture) {
 }
 int main(int argc,char **argv)try{
   if(argc!=2)return 2;
-  check_position_flowbox();check_field();check_reference();check_pipeline(argv[1]);
+  check_position_flowbox();check_post_field_feedback();check_field();check_reference();check_pipeline(argv[1]);
   std::cout<<"PASS polar field, seam and unknown coverage, reference integral, tilted harmonic plan, rolling renewal and refusal\n";
   return 0;
 }catch(const std::exception &e){std::cerr<<e.what()<<'\n';return 1;}

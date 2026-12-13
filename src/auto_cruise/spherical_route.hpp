@@ -128,17 +128,30 @@ struct CruiseRoute {
     bool valid;
   };
 
-  Tracking tracking(Radial position,double progress,bool terminal=false) const {
-    const auto ref=reference(progress);
-    const auto delta=add(position,ref.position,-1.);
-    auto tangent=ref.derivative.dir;
+  // Geometry only. The field must see the commanded tangent, independent
+  // of lateral error, heading feedback and the previous actuator command.
+  Reference intent(Radial position,double progress,bool terminal) const {
+    auto ref=reference(progress);
     // Recover longitudinally after passing the endpoint. The same transverse
     // section and feedback apply when travelling in the opposite direction.
-    if(terminal && progress>=length() && delta.r*cosine(delta.dir,tangent)>0.)
-      tangent=spherical::opposite(tangent);
+    if(terminal && progress>=length()){
+      const auto delta=add(position,ref.position,-1.);
+      if(delta.r*cosine(delta.dir,ref.derivative.dir)>0.)
+        ref.derivative.dir=spherical::opposite(ref.derivative.dir);
+    }
+    return ref;
+  }
+
+  static Tracking section(Radial position,const Reference &ref,Bearing tangent) {
+    const auto delta=add(position,ref.position,-1.);
     Tracking track{PositionFlowBox(tangent,ref.curvature),{},tangent,ref.derivative.r,false};
     track.valid=ref.derivative.r>=1e-8 && track.box.coordinates(delta,track.coordinates);
     return track;
+  }
+
+  Tracking tracking(Radial position,double progress,bool terminal=false) const {
+    const auto ref=intent(position,progress,terminal);
+    return section(position,ref,ref.derivative.dir);
   }
 
   struct Actuation {Radial v,u,w;};

@@ -1,0 +1,465 @@
+% !TeX program = xelatex
+% 从本文件所在目录用 XeLaTeX 连续编译两次。图片目录与本文件一起保存。
+\documentclass[12pt,a4paper]{article}
+\usepackage[UTF8,scheme=chinese,fontset=fandol]{ctex}
+\usepackage[top=22mm,bottom=22mm,left=24mm,right=24mm,headheight=15pt]{geometry}
+\usepackage{amsmath,amssymb,bm,booktabs,array,longtable,enumitem,graphicx,xcolor,fancyhdr,caption}
+\usepackage[hidelinks,unicode]{hyperref}
+\definecolor{ink}{HTML}{184E59}
+\graphicspath{{figures/isaac_directional/}}
+\linespread{1.13}
+\setlength{\parindent}{2em}
+\setlength{\parskip}{0.38em}
+\setlength{\emergencystretch}{2em}
+\setlength{\LTleft}{0pt}
+\setlength{\LTright}{0pt}
+\renewcommand{\arraystretch}{1.23}
+\setlist{leftmargin=*,nosep}
+\captionsetup{font=small,labelfont=bf,labelsep=quad,hypcap=false}
+\pagestyle{fancy}\fancyhf{}
+\fancyhead[L]{\small 球面流线导航与深度制动}
+\fancyhead[R]{\small 四相机飞行控制}
+\fancyfoot[C]{\thepage}
+\newcommand{\term}[1]{\par\noindent\textbf{#1}\quad}
+\newcommand{\paperfig}[3]{\begin{center}\includegraphics[width=\linewidth]{#1}\captionof{figure}{#2}\label{#3}\end{center}}
+\hypersetup{pdftitle={基于四路深度的球面流线导航与位置流盒纠偏}}
+\begin{document}
+\thispagestyle{plain}
+{\color{ink}\noindent\Large\bfseries 基于四路深度的球面流线导航与位置流盒纠偏\par}
+{\noindent\large 方法、公式与 Isaac Sim 闭环实验\par}
+\medskip
+\noindent\textbf{摘要}\quad
+沿给定航线飞行时，局部导航需要同时回答三个问题：机体应往哪边转，已经横偏多少，以及按当前速度还要留出多少距离才能停下。本文将四台相机的深度表示为方向球面上的径距属性，在局部可行方向域内按需求解调和场。控制器以航线位置流盒估计横偏、修正期望航向，从球面流线选择本拍转向，再沿限幅后的实际速度方向检查整机与制动行程。在 Isaac Sim 的 R05 Cloud 与四门机库场景中，两次飞行均到达并在终点保持零速 0.50 s。共计 6,215 个决策拍，整拍平均耗时分别为 0.844 和 0.799 ms；两场独立扫掠均为零重叠。
+\section{从观测方向到实际运动}
+四台相机随无人机移动。单位球面以当前机体为观测中心，一个方向由方位角和仰角给定。径距记录沿视线最近看到了多远，观测标记记录该处是否看全。飞行指令还需要米制位置和速度。表~\ref{tab:objects} 列出不同量的作用。
+\begin{center}
+\captionof{table}{一次决策中使用的几何量}\label{tab:objects}
+\begin{tabular}{@{}p{.24\linewidth}p{.23\linewidth}p{.46\linewidth}@{}}\toprule
+量 & 单位或定义域 & 用途 \\ \midrule
+像素光轴深度 $Z$、径距 $\rho$ & m & 表示障碍距离，保留原始有效性。\\
+方向 $q$、势 $\phi(q)$ & 单位球面 $S^2$；势无量纲 & 梯度的切向指明航向如何转动。\\
+实测位置 $p$、两轴误差 $\eta$ & m & 给定航线的局部流盒提供横向反馈。\\
+速率 $v$、行程 $L$ & m/s、m & 限定可执行速度，检查机体尺度的扫掠与停车净空。\\
+\bottomrule\end{tabular}
+\end{center}
+\term{起点的含义}球面流线从本拍的起始航向 $q_0$ 出发，机体在运动时通常取实测速度的方向。实测速率接近零时，优先使用最近一次有效的运动方向；若尚无该观测，则以引导方向初始化。制动通道则从实测机体位置 $p$ 出发。航线由场景给定，控制器无需沿流线累加未来空间位置点列，也无需生成十步位置预览。
+\clearpage
+\section{球面方向域与局部调和场}
+设 $K_c$ 为相机内参，$R_{BC}$ 为相机到机体的旋转，$(u,v_p)$ 为像素坐标。由光轴深度 $Z$ 得到沿射线的距离与单位方向
+\begin{equation}
+ b=K_c^{-1}(u,v_p,1)^\top,\qquad \rho=Z\lVert b\rVert,\qquad q=R_{BC}b/\lVert b\rVert .
+\end{equation}
+例如，像素位于图像边缘时 $b=(0.5,0,1)$，$Z=2$ m 对应的径距为 $\sqrt{5}$ m。求场时把四路观测合并成方向网格，记录有效覆盖和最近径距。障碍按机体包络扩张；受遮挡或证据不完整的方向不能直接放行。最终验真保留各台相机的真实安装位置。
+\term{粗细层如何耦合}在 $3^\circ$ 粗层检查起始方向与出口的可达性，并保留出口标签；在 $1^\circ$ 细层沿起点至出口的连通格链，向可行邻格先扩三层。当流线受人工截取的边界限制时，可扩域重试。数值势只在这条局部通道求解。出口为高势 1，选定的低势格为 0，侧边取零通量。粗层向细层传递连通关系和出口，侧边无需插值粗势值。
+\paperfig{field_domain.png}{R05 首帧四路深度的离线建场示例。左为完整方向球面的角度展开，右为局部细通道。起向 $(-18^\circ,8^\circ)$ 与目标 $(67^\circ,7^\circ)$ 由演示指定；678 个细格内的白线表示航向序列。双场景飞行的航向由各自当拍的状态决定。}{fig:field}
+在可行域 $\Omega\subset S^2$ 上，连续形式为 $\Delta_{S^2}\phi=0$。离散后，格 $i$ 的内部方程为 $\sum_{j\sim i}w_{ij}(\phi_i-\phi_j)=0$。权重由球面网格几何给出；零通量边界不向域外传递通量。给定边界后，用稀疏 LDLT 求解内部势值。附录~\ref{app:field} 给出细域的构造、离散算子的唯一性、残差验收和极区梯度。
+\clearpage
+\section{流线给航向，深度决定能否放行}
+在梯度非零处，以累计转角 $\zeta$ 为参数，方向流线满足
+\begin{equation}
+ \frac{dQ}{d\zeta}=\frac{\nabla_{S^2}\phi(Q)}{\lVert\nabla_{S^2}\phi(Q)\rVert},\qquad Q(0)=q_0 .
+\end{equation}
+$Q$ 的每个样本给出接下来可能采用的航向。控制器依本拍转角预算选取流线样本，检查跨样本短弧的覆盖，再由执行限幅决定实际能转过的角度。若起向已经处于出口，目标也在出口且连弧覆盖充分时可直接朝目标转动。长视距网格缺少可执行方向时，短程球冠上的解析调和场也能给出朝目标的大圆转向；该方向仍须经过执行和净空检查。
+\term{求场与观测的频率}首次引导、目标航向相对上次求场改变超过 $1^\circ$、离开上次求场点的距离加所需行程达到 4 m，或流线接续、执行约束与新深度检查失败，都可触发重算。其余拍可继续沿已有流线选方向。四路深度每拍更新，重用航向不等于重用上一拍的放行结论。
+\term{速度从何而来}势场梯度归一化后只提供转向。起步、目标巡航和终段减速给出速率请求，位置反馈与执行器限幅共同决定下一拍可执行速度。直飞时，球面上可以始终停留在同一个方向，机体依然以米每秒为单位向前运动。
+\term{要给刹车留多远}在可执行速度 $v$ 的方向上，以基础半径 $r_0=0.30$ m 检查从机体中心延伸的整段通道。令物理步长 $\Delta t=0.005$ s，执行模型的应急减速度 $a=150$ m/s$^2$，则
+\begin{equation}\label{eq:stop}
+ L(v)=2v\Delta t+\frac{v^2}{2a},\qquad L(12)=0.12+0.48=0.60\ {\rm m}.
+\end{equation}
+其离散推导见附录~\ref{app:execution}。前项为两个离散步长的行程余量，后项为匀减速停车距离。$0.60$ m 是所需通道的长度，$0.30$ m 是包络半径。短程解析转向还按式~\eqref{eq:capradius} 加宽通道。
+\term{为何向上、向左或向右都要重新检查}方向图上的“洞”表示该组角度受阻或缺少证据。从洞的上缘经过只表示仰角变大。若机体受转向限幅实际向左前方运动，控制器沿左前方检查式~\eqref{eq:stop} 的通道。设某一回波相距 $d$，与实际方向夹角为 $\theta$，其到有限中心线段的距离平方为
+\begin{equation}
+ (d\sin\theta)^2+\big[d\cos\theta-\operatorname{clip}(d\cos\theta,0,L)\big]^2 .
+\end{equation}
+回波与包络相交就否决该方向；还要有完整观测覆盖才能放行。静态场景中已有的净空证据可补部分盲区，当拍的新回波冲突优先。侧绕空间不足时，控制器需另选可认证的动作或制动。正向覆盖与接触否决的几何推导见附录~\ref{app:depth-certificate}。
+\clearpage
+\section{航线横偏与截面反馈}
+\subsection{用同一截面比较两条流线}
+飞机的速度方向可以与航线切向一致，而机体中心平行偏离航线 10 cm。此时误差量应随位置偏移改变，并以米计量。为建立这一量，先写出 FLARE 的空间流盒定义，再推得航线附近局部流盒的闭式表达。
+
+FLARE 以位置 $\xi$ 为自变量。在粗、细自由域 $\Omega^c,\Omega^f$ 分别求解 $\Delta\phi^{c,f}=0$。粗场在外边界按命令方向 $q_{\rm cmd}$ 赋值；细场在自由耦合边界 $\Gamma_{cf}$ 继承粗势。两层在暴露的膨胀障碍面上均取零法向通量，即
+\begin{equation}
+ \phi^c|_{\partial W^c}=q_{\rm cmd}^{\top}\xi,\qquad
+ \phi^f|_{\Gamma_{cf}}=\phi^c|_{\Gamma_{cf}},\qquad
+ \partial_n\phi^{c,f}|_{\partial O^{c,f}}=0 .
+\end{equation}
+在 FLARE 的固定场区间 $[t_r,t_{r+1})$，记空间势为 $\phi_r^f$，位置向量为 $\xi$，参考锚点为 $a_r$。取 $C^1$ 场 $u_r=\nabla\phi_r^f$，要求在所考虑邻域内 $\lVert u_r\rVert\ge u_{\min}>0$。以 $\ell$ 表示流参数，沿 $u_r$ 的积分曲线 $\xi'(\ell)=u_r(\xi(\ell))$，有
+\begin{equation}
+ \frac{d}{d\ell}\phi_r^f(\xi(\ell))=\lVert u_r(\xi(\ell))\rVert^2>0,\qquad
+ \Sigma_r=\{\xi:\phi_r^f(\xi)=\phi_r^f(a_r)\}.
+\end{equation}
+势值严格递增，故一条积分曲线至多一次穿过等势截面 $\Sigma_r$。取足够小的流盒，使邻近曲线各有一次交点，记过 $\xi$ 的曲线与截面的交点为 $\Psi_r(\xi)$。取 $E_r\in\mathbb R^{3\times2}$，其两列构成 $\Sigma_r$ 在 $a_r$ 处切平面的一组正交单位基。在截面投影局部一一对应的邻域内定义\cite{flare}
+\begin{equation}\label{eq:p5flarechart}
+ \chi_r(\xi)=E_r^\top(\Psi_r(\xi)-a_r),\qquad
+ \eta_r(t)=\chi_r(p(t)),\qquad J_r(\xi)=D_\xi\chi_r(\xi).
+\end{equation}
+$\chi_r$ 是给空间位置标记流线的二维坐标映射，$\eta_r$ 是在实测位置 $p(t)$ 取值所得的误差。参考流线经过 $a_r$，其标签为零。同一流线上的位置共有一个交点，对标签沿线求导即得 $J_r u_r=0$。
+
+在 $\operatorname{rank}J_r=2$ 的邻域内，$J_rJ_r^\top$ 可逆。令 $\hat u_r=u_r/\lVert u_r\rVert$、$K=K^\top\succ0$，取切向速率 $v_t\ge0$，则
+\begin{align}
+ J_r^\dagger&=J_r^\top(J_rJ_r^\top)^{-1},\qquad J_rJ_r^\dagger=I_2,\\
+ v_{\rm cmd}&=v_t\hat u_r-J_r^\dagger K\eta_r,\qquad
+ \dot\eta_r=J_r v_{\rm cmd}=-K\eta_r .
+\end{align}
+最后一个等号要求场和锚点固定，且 $\dot p=v_{\rm cmd}$。若实际速度偏差为 $e_v=\dot p-v_{\rm cmd}$，则右端多出 $J_re_v$。更换场或锚点也会改变交点映射，因而不能把固定场内的指数衰减直接外推至整场飞行。
+
+\clearpage
+\subsection{由航线的密切圆求两个横向坐标}
+球面势 $\phi(q)$ 的自变量是航向；要把平行偏移量换成米，本文在给定航线附近另构造局部位置势。沿实测航线进度选择锚点 $a_0$，站距和平滑切向的构造见附录~\ref{app:route-control}。航线切向在折点两侧平滑过渡，过渡半宽最多为 1.8 m，并受端点距离限制。在光滑、非退化的局部段，取单位切向 $T$、主法向 $N$、副法向 $B=T\times N$ 和曲率 $\kappa>0$。将 $p-a_0$ 沿 $T,N,B$ 的分量记为 $(x,y,z)$。局部密切圆的圆心为 $a_0+N/\kappa$；令
+\begin{align}
+ A&=1-\kappa y,\qquad C=\kappa x,\qquad D=\sqrt{A^2+C^2},\nonumber\\
+ \theta&=\operatorname{atan2}(C,A),\qquad \Phi=\theta/\kappa.
+ \label{eq:p5circlepotential}
+\end{align}
+$D$ 是机体到圆心轴距离与参考半径 $1/\kappa$ 的比值。$\Phi$ 的量纲为米，在参考圆上等于相对锚点的有符号弧长。计算要求 $A>0.5$，以选择经过锚点的局部分支并远离圆心轴。直接微分得
+\begin{equation}
+ \nabla\Phi=\frac{AT+CN}{D^2}=\frac{t}{D},\qquad
+ t=T\cos\theta+N\sin\theta,\qquad n=-T\sin\theta+N\cos\theta .
+\end{equation}
+因 $\partial_x(A/D^2)=-2\kappa AC/D^4$，$\partial_y(C/D^2)=2\kappa AC/D^4$，且 $\partial_z\Phi=0$，故此局部位置势满足 $\Delta\Phi=0$。其流线为固定 $D,z$ 的同轴圆弧。沿该圆弧回到锚点截面 $\Phi=0$，有 $x=0$、$1-\kappa y=D$。交点减去锚点后沿 $N,B$ 的两个坐标为
+\begin{equation}\label{eq:p5circlechart}
+ \eta_N=\frac{1-D}{\kappa}
+        =\frac{2y-\kappa(x^2+y^2)}{1+D},\qquad \eta_B=z .
+\end{equation}
+第二个表达式由 $1-D^2=2\kappa y-\kappa^2(x^2+y^2)$ 得出，避免小曲率下相近数相减。直线情形取极限 $\Phi=x$、$(\eta_N,\eta_B)=(y,z)$，法平面可用任一组正交单位基。密切圆在锚点与航线具有相同的位置、切向和曲率；对变曲率航线，式~\eqref{eq:p5circlechart} 是所选局部位置场的精确截面坐标。
+
+\clearpage
+\subsection{由两个坐标恢复目标速度}
+固定锚点和局部基时，$\partial_x\eta_N=-C/D$，$\partial_y\eta_N=A/D$。因此本文局部流盒的雅可比 $J$ 满足
+\begin{equation}\label{eq:p5circlejac}
+ J=\begin{bmatrix} n^\top\\ B^\top\end{bmatrix},\qquad
+ Jt=0,\qquad JJ^\top=I_2,\qquad J^\dagger=J^\top .
+\end{equation}
+这给出了式~\eqref{eq:p5flarechart} 在本地直线或圆弧场中的显式实现。取 $\eta=(\eta_N,\eta_B)^\top$，反馈增益 $k=2\ {\rm s}^{-1}$，请求速率 $V>0$。先按误差大小产生横向速度，再按同一系数缩放两个反馈分量：
+\begin{align}
+ w_0&=-kJ^\top\eta=-k(\eta_N n+\eta_B B),\\
+ \lambda&=\begin{cases}
+ 1,&\lVert w_0\rVert\le0.95V,\\
+ 0.95V/\lVert w_0\rVert,&\lVert w_0\rVert>0.95V,
+ \end{cases}\qquad w=\lambda w_0,\\
+ v_d&=\sqrt{V^2-\lVert w\rVert^2}\ t+w .
+ \label{eq:p5commandspeed}
+\end{align}
+因 $t^\top w=0$，故 $\lVert v_d\rVert=V$。横向需求达到上限时，沿线分量仍有 $\sqrt{1-0.95^2}\,V$。$V=0$ 时请求停稳，无须按零速计算缩放。以直线为例，若机体偏向正法向 0.10 m、$\eta_B=0$，在 $V=12$ m/s 时横向反馈指向 $-N$，其速率为 0.20 m/s；切向速率约 11.998 m/s。
+ 
+\term{衰减成立的条件}固定流盒内取 $W=\tfrac12\lVert\eta\rVert^2$。若实际速度等于式~\eqref{eq:p5commandspeed}，由式~\eqref{eq:p5circlejac} 得
+\begin{equation}
+ \dot\eta=-\lambda k\eta,\qquad
+ \dot W=-\lambda k\lVert\eta\rVert^2.
+\end{equation}
+未限幅时 $\lambda=1$，误差为 $\eta(t_0)e^{-k(t-t_0)}$；限幅后按实际的 $\lambda$ 衰减。若实际速度与流盒目标速度相差 $e_v=\dot p-v_d$，固定流盒中还会产生 $Je_v$ 项。航线锚点随进度更新时，标签本身随截面改变。起步、巡航、候选转向及减速均用米制横偏提供引导；前方观察点辅助可见性或相机朝向。最终速度还受球面方向选择、执行限幅及深度净空约束，实际横偏见图~\ref{fig:profiles}。
+\clearpage
+\section{Isaac Sim 闭环飞行}
+R05 Cloud 的起点、终点依次为 $(-46.4,-16.8,10.0)$ 和 $(246.4,48.8,10.0)$ m；四门机库为 $(-16,-7,3)$ 和 $(1,7,5.5)$ m。两场都给定几何航线。四台相机提供深度，控制器输出速度命令，仿真端通过带加速度限幅的一阶速度响应积分位姿，再采集下一组深度。图像和轨迹均来自这条闭环。算法线程采用 SCHED\_FIFO，优先级 5；协调线程绑定 CPU 0，四个相机线程分别绑定 CPU 1--4。
+\paperfig{flight_frames.jpg}{Isaac Sim 飞行画面。左为 R05 的 11.835 s，右为四门机库的 1.565 s，两帧实测速率均为 12.00 m/s。截图取自仿真跟拍相机，已按仿真时间与控制指令和轨迹对齐。}{fig:frames}
+\begin{center}
+\captionof{table}{两条航线的飞行结果。仿真时长计入终点保持。}\label{tab:flights}
+\begin{tabular}{@{}lrr@{}}\toprule
+指标 & R05 Cloud & 四门机库\\\midrule
+飞行距离（m） & 308.731 & 47.500\\
+仿真时长（s） & 27.020 & 5.055\\
+实际峰值速率（m/s） & 12.000 & 12.000\\
+终点位置误差（m） & 0.1901 & 0.1902\\
+终点零速保持（拍） & 100 & 100\\
+独立扫掠净空下界（m） & 0.532 & 0.802\\
+发生扫掠重叠的段数 & 0 & 0\\
+\bottomrule\end{tabular}
+\end{center}
+独立审计以相邻两个实测位置构成弦段，用包住该弦段和 0.10 m 机体球的中点球与场景占据体素比较。表~\ref{tab:flights} 的净空是整条航线上取得的最小下界；在线控制使用的 0.30 m 包络还包含跟踪余量，两项检查的半径与数据来源各有定义。
+\clearpage
+\subsection{速度与米制横向误差}
+\paperfig{flight_profiles.pdf}{两次闭环在各自仿真时间轴上的实测速率与横向误差。误差大小取 $\sqrt{\eta_N^2+\eta_B^2}$，仅在有有效控制器流盒记录的决策拍计算。两列时间范围随航程而异。}{fig:profiles}
+R05 的有效决策拍为 5,304，四门机库为 911。R05 的横向误差均值为 0.486 cm，峰值为 3.651 cm；机库分别为 1.050 cm 和 3.078 cm。位置误差单位为厘米，速率单位为米每秒。给定航向即使正确，这两个横向分量仍会随横向位置的变化而变化。终点位置误差还包含沿航线方向的剩余距离，含义与图中的横向误差不同。
+\term{如何读图}飞行时间从仿真时钟读取。同一时间列上可以对照速率变化与横偏，单次观测不足以将某次误差峰值归因于某个控制环节。实验图的速度与误差并列方式参考 FLARE 图 4；两场数据均取自本文 Isaac Sim 控制器及仿真位姿记录。
+\subsection{求场频率}
+R05 有 766 拍请求数值场，占决策拍的 14.4\%；机库有 155 拍，占 17.0\%。求场次数包括进行过尝试的拍。R05 采用当拍新生成的多点网格流线 0 拍，机库 1 拍。其余情形可以使用已在出口的方向、接续方向流线或短程解析流线。两场共 6,215 拍，独立未来空间参考的生成次数和提交次数均为零。这些场景验证了方向复用与逐拍停距检查，对必须沿多点数值流线绕过复杂障碍的工况覆盖有限。
+\clearpage
+\subsection{整拍决策耗时}
+\paperfig{decision_latency.pdf}{R05 与四门机库的逐拍决策耗时分布。按本拍是否求场分组，各组的经验累计比例独立归一化。横轴为整拍墙钟耗时（ms），虚线标示 5 ms 控制周期。}{fig:latency}
+\begin{center}
+\captionof{table}{整拍耗时与控制周期。P99 采用线性插值。}\label{tab:lat}
+\begin{tabular}{@{}lrrrrr@{}}\toprule
+场景 & 决策拍数 & 平均（ms）& P99（ms）& 最大（ms）& 超过 5 ms\\\midrule
+R05 Cloud & 5,304 & 0.844 & 2.111 & 2.837 & 0\\
+四门机库 & 911 & 0.799 & 2.105 & 2.521 & 0\\
+\bottomrule\end{tabular}
+\end{center}
+R05 的求场拍和未求场拍平均耗时分别为 1.847 和 0.675 ms；机库分别为 1.744 和 0.605 ms。R05 最慢一拍占控制周期的 56.7\%，机库占 50.4\%。均值、P99 和最大值描述整次飞行内的样本分布；此处每个场景在共享主机上取一次正式运行。终点保持步单独记录，未计入决策拍的耗时分布。上述结果来自已有闭环飞行记录的复算。
+\begin{thebibliography}{1}
+\bibitem{flare} Anonymous Authors. \emph{FLARE: Closed-loop Navigation via Harmonic Flow-induced Reference Generation}. 匿名稿，第 III 节，图 3--4，式 (5)--(10)。
+\end{thebibliography}
+\clearpage
+\appendix
+\section{像素、角格与净空的量纲}
+\term{同一方向上的两个量}在球面上，用方位角 $\alpha$ 表示往水平面哪边转，用仰角 $\beta$ 表示向上抬或向下俯。为说明几何关系，可把两个角写成等价的单位方向：
+\begin{equation}
+\label{eq:sphere}
+d_B(\alpha,\beta)=
+(\cos\beta\cos\alpha,\ \cos\beta\sin\alpha,\ \sin\beta).
+\end{equation}
+这个单位方向有两个自由度。若把最近回波从 1 m 移至 10 m，方向 $d_B$ 可以完全相同，而径距与停车可行性都会改变。求场时查表得到球格及其观测窗口；执行前用各路相机的标定和位姿检验实际通道，保留平移带来的视差。
+\term{两级图像摘要}一级像素块为 $4\times4$，二级把相邻的 $3\times3$ 个一级块再合并。设第 $j$ 块有 $n_j$ 个有效像素、平均光轴深度为 $\bar Z_j$、最小射线距离为 $\rho_{\min,j}$。有有效像素时，二级摘要满足
+\begin{equation}
+\label{eq:pool}
+\bar Z_2=\frac{\sum_{j:\,n_j>0} n_j\bar Z_j}{\sum_j n_j},
+\qquad
+\rho_{\min,2}=\min_{j:\,n_j>0}\rho_{\min,j}.
+\end{equation}
+左式让每个有效像素贡献相同权重，右式保留最近障碍。一个矩形里出现一根窄柱时，即便均值很大，最小值仍然可以很小。原始有效性与补值结果分开存储；摘要用于筛选，需要放行动作时还要检查原图窗口的完整覆盖。
+\term{障碍在方向球面上有多宽}观察中心离障碍越近，同一半径的机体占据的角度越大。取包络半径 $r_{\rm env}$ 和回波所属距离档的保守下界 $\rho_{\rm lo}$，相切视线给出基础排除半角：
+\begin{equation}
+\label{eq:inflation}
+\delta_{\rm base}=
+\begin{cases}
+\pi,&\rho_{\rm lo}\le r_{\rm env},\\
+\arcsin(r_{\rm env}/\rho_{\rm lo}),&\rho_{\rm lo}>r_{\rm env}.
+\end{cases}
+\end{equation}
+在 $\rho_{\rm lo}=2.0$ m、$r_{\rm env}=0.30$ m 时，基础半角约 $8.63^\circ$；实现还要计入像素块和球面格的离散余量。被遮挡的方向不能用“没有检测到近障”来证明可行。已有清晰观测能否支持所需的整段运动，要回到式~\eqref{eq:stop} 对应的原图检查。
+\clearpage
+\section{从连续调和势到方向样本}\label{app:field}
+\subsection{细域、离散方程与验收}
+用 $C(q_0)$ 表示起点所在的可行方向格连通分量，邻接只取球面网格上共享边的格。若期望方向所在格属于 $C(q_0)$，就以该格为出口中心；否则在 $C(q_0)$ 中取与期望方向夹角最小的格。设 $P$ 为从出口沿搜索树回溯到起点的细格链，$d_C$ 为 $C(q_0)$ 内按边计数的图距离。初次构造的局部细域为
+\begin{equation}\label{eq:local-fine-support}
+ \Omega_h=\{i\in C(q_0):\min_{j\in P}d_C(i,j)\le 3\}.
+\end{equation}
+三层是图上的邻接步数；其物理含义随仰角和障碍形状变化。沿用已认证的通道时，先确认它仍包含起始格和出口中心。细域内承接粗图出口标签，其余格中选距代表出口角距最远的一格作为低势端；若细域全落在出口帽中，需另取一个非起始格作低势端，保持起始格仍可作为出口。高、低势端无法同时建立时，本次数值场无效。
+\term{球面上各格的距离不同}在经纬角坐标下，球面线元满足 $ds^2=\cos^2\!\beta\,d\alpha^2+d\beta^2$。相同的方位角增量在极区对应较短的弧长。将这个度量代入调和方程得到
+\begin{equation}
+\label{eq:laplace}
+\Delta_{S^2}\phi
+=\frac{1}{\cos^2\beta}\frac{\partial^2\phi}{\partial\alpha^2}
++\frac{1}{\cos\beta}\frac{\partial}{\partial\beta}
+\left(\cos\beta\,\frac{\partial\phi}{\partial\beta}\right)=0.
+\end{equation}
+在仰角为 $\beta_i$ 的格上，把出入通量相加得到有限体积离散式。$\Delta\alpha,\Delta\beta$ 为角步长，$\beta_{\rm face}$ 为横向格面所在仰角，$N(i)$ 为参与连接的邻格集合：
+\begin{equation}
+\label{eq:flux}
+w_\alpha=\frac{\Delta\beta}{\cos\beta_i\,\Delta\alpha},
+\qquad
+w_\beta=\frac{\cos\beta_{\rm face}\,\Delta\alpha}{\Delta\beta},
+\qquad
+\sum_{j\in N(i)}w_{ij}(\phi_i-\phi_j)=0.
+\end{equation}
+固定高势和低势的格进入右端项。设 $D$ 为固定值格集合，$A$ 为未知格的系数矩阵，则
+\begin{equation}
+\label{eq:matrix}
+\begin{gathered}
+A\phi=b,\qquad
+A_{ii}=\sum_{j\in N(i)}w_{ij},\\
+A_{ij}=-w_{ij}\ \text{（相连的未知格）},\qquad
+b_i=\sum_{j\in N(i)\cap D}w_{ij}\phi_j,
+\end{gathered}
+\end{equation}
+\term{解的唯一性与数值验收}令 $I$ 表示细域内部未知格集合，$D$ 表示固定势值格集合。跨域外的格面通量取零，故不装配该面的边。对任意内部扰动 $z$，在 $D$ 上补零，则
+\begin{equation}\label{eq:ground-energy}
+ z^\top A z
+ =\sum_{\{i,j\}\subset I,\,i\sim j} w_{ij}(z_i-z_j)^2
+ +\sum_{i\in I}\sum_{j\in N(i)\cap D}w_{ij}z_i^2 .
+\end{equation}
+第一项每条无向边只计一次。权重正且每个内部连通分量都可达固定值格时，右端为零只能有 $z=0$，于是 $A$ 正定，固定边界下的离散解唯一。实际求解用带排序的稀疏 $LDL^\top$ 分解。记 $\widehat\phi_I$ 为求出的未知势列向量，将它重新代回离散方程，计算
+\begin{equation}\label{eq:true-fv-residual}
+ r_i=b_i-(A\widehat\phi_I)_i,\qquad
+ \varepsilon_{\rm FV}=\max_{i\in I}\frac{|r_i|}{A_{ii}}
+ \le 10^{-7},\qquad A_{ii}>0 .
+\end{equation}
+该量表示格势偏离其邻格加权均值的最大幅度。还要求域内所有势为有限数且落在 $[-10^{-5},1+10^{-5}]$；只有固定值格而没有未知格时，残差取零，边界仍须有效。同一离散系统复用数值解时，核对边界标签、固定值、算子连接与权重、容差是否一致。此判据约束的是离散平衡误差；整机停车净空另用相机原图认证。
+\clearpage
+\subsection{从常规纬度过渡到极区}
+按边界条件得到数值势后，插值得到位置 $d$ 处的球面梯度。以局部东、北单位切基 $e_\alpha,e_\beta$ 展开。在 $|\beta|<\pi/2$ 且梯度非零时有
+\begin{equation}
+\label{eq:gradient}
+g(d)=\nabla_{S^2}\tilde\phi(d)
+=\frac{\partial_\alpha\tilde\phi}{\cos\beta}e_\alpha
++\partial_\beta\tilde\phi\,e_\beta,\qquad
+\hat g(d)=\frac{g(d)}{\|g(d)\|}.
+\end{equation}
+\term{极区的局部坐标}常规网格在非极区用双三次 Hermite 插值取得势 $\phi_H$ 和两项角偏导。当 $|\beta|>84^\circ$ 时，为避免在极点直接使用含 $1/\cos\beta$ 的方位导数，取相应极点为原点。记 $s_p=\operatorname{sgn}(\beta)$、$\rho_p=\pi/2-s_p\beta$，并令
+\begin{equation}\label{eq:polar-coords-fit}
+ u=\rho_p\cos\alpha,\quad v=\rho_p\sin\alpha,\qquad
+ \phi_P=c_0+c_1u+c_2v+c_3\rho_p^2 .
+\end{equation}
+$\rho_p$ 是到极点的角半径，单位为弧度。对同一侧 $|\beta_i|\ge84^\circ$ 的完整纬环，用全部有效域内细格的势值最小二乘拟合四个系数。若有缺格或拟合退化，则该极区查询失败。将式~\eqref{eq:polar-coords-fit} 分别沿东向、北向单位切基求导，可得
+\begin{align}
+ g_{P,\alpha}&=\frac{\rho_p}{\sin\rho_p}(-c_1\sin\alpha+c_2\cos\alpha),\notag\\
+ g_{P,\beta}&=-s_p(c_1\cos\alpha+c_2\sin\alpha+2c_3\rho_p).
+ \label{eq:polar-tangent}
+\end{align}
+其中 $\rho_p/\sin\rho_p\to1$；极点处切向分量随基的选择转动，所表示的切向量有有限极限。以 $\beta_0=84\pi/180$、$\beta_1=86\pi/180$ 定义过渡带。令 $t=\operatorname{clip}((|\beta|-\beta_0)/(\beta_1-\beta_0),0,1)$，$w=3t^2-2t^3$，则
+\begin{align}
+ \tilde\phi&=(1-w)\phi_H+w\phi_P,\notag\\
+ \nabla_{S^2}\tilde\phi&=(1-w)g_H+w g_P
+   +(\phi_P-\phi_H)\,\partial_\beta w\,e_\beta,\label{eq:polar-blend}\\
+ \partial_\beta w&=\frac{6t(1-t)\,s_p}{\beta_1-\beta_0}\quad(\beta_0<|\beta|<\beta_1).\notag
+\end{align}
+过渡带两端 $\partial_\beta w=0$，混合势的一阶导数在各端与对应局部场相接。在 $|\beta|\ge\beta_1$ 时 $w=1$，直接取极冠势及其梯度。混合梯度的末项来自乘积求导。用 $\nabla_{S^2}\tilde\phi$ 的模筛除停滞点：在非出口格，模大于 $10^{-7}$ 且结果有限时，才可归一化作为下一积分步的切向。
+\clearpage
+\section{角进度、控制步和飞行距离}
+\term{从哪个方向开始积分}令 $R_o$ 表示观测坐标系到世界系的旋转，$v_W$ 表示实测世界系速度。当实测速率超过运动方向的有效门槛时，
+\begin{equation}
+ q_0=R_o^\top v_W/\lVert v_W\rVert .
+\end{equation}
+这给出方向积分的初始条件；该处势值由边界和可行域决定。若无人机正向东飞而期望转向北，当前实测方向与目标分别用于确定起点和可达出口。
+\term{球面中点步}设 $h$ 为本次尝试转过的角度，$\hat g$ 为归一化梯度。先从 $q_k$ 走半步到 $q_m$，把中点梯度沿短弧平行移动回起点切平面，再走整步：
+\begin{align}
+ q_m&=\operatorname{Exp}_{q_k}\!\left(\tfrac{h}{2}\hat g(q_k)\right), \\
+ u_m&=\mathcal P_{q_m\to q_k}\hat g(q_m),\qquad
+ q_{k+1}=\operatorname{Exp}_{q_k}(h u_m).
+\end{align}
+$\mathcal P$ 表示平行移动。对单位切向 $u$，指数映射的等价几何表达为 $\operatorname{Exp}_{q}(h u)=q\cos h+u\sin h$。计算采用局部切平面的两个分量。相邻方向间的夹角可写为
+\begin{equation}
+ \delta_k=\operatorname{atan2}\!\left(\lVert q_k\times q_{k+1}\rVert,\ q_k\cdot q_{k+1}\right),\qquad
+ \zeta_j=\sum_{k<j}\delta_k .
+\end{equation}
+$\zeta_j$ 的单位是弧度。到达出口的方向序列提供候选，实际下发前还要限制本拍转角。控制器允许跳过中间方向样本的前提是，起向到候选方向的短弧也得到细域覆盖证据。
+\term{一个角步何时有效}从 $h=0.8^\circ$ 尝试，一步中对 $q_k$、中点 $q_m$ 和终点 $q_{k+1}$ 的三条短弧逐一验证。每条短弧都包含在以该弧中点为心、以半弧长为角半径的球冠内；先查覆盖该球冠的全部方向格，保守包围若不能确证则二分短弧再查。未决的交叠不放行。除三弧均位于已知可行细域，还须满足
+\begin{equation}\label{eq:step-potential-progress}
+ \tilde\phi(q_{k+1})\ge\tilde\phi(q_k)-10^{-12},\qquad
+ d_{S^2}(q_k,q_{k+1})>32\,\epsilon_{\rm mach},
+\end{equation}
+其中 $\epsilon_{\rm mach}$ 为双精度机器精度，角距以弧度计。失败时将 $h$ 减半再试。只有到达出口格才得到可供选向的数值流线；若失败仅来自局部细域的人工侧界，可以在同一可行分量中再向外扩三层重求，总共最多三轮。受阻或未知的方向不会因为扩域而转为可行。
+\term{从航向到下一拍速度}设一阶执行模型的响应时间为 $\tau=0.10$ s，速度状态为 $v_k$。在非零输入且加速度未饱和时，要使预测速度达到给定的 $v_{k+1}$，可从一步模型反解出理想输入
+\begin{equation}
+ u_k=v_k+\frac{v_{k+1}-v_k}{\Delta t/\tau}.
+\end{equation}
+若理想输入超出幅值或变化率限制，需用可施加的输入重新预测 $v^+$，再认证该方向；计算见式~\eqref{eq:p5plant}。
+\clearpage
+\section{给定航线的沿程位置、曲率与引导速率}\label{app:route-control}
+\term{沿程位置用于选取流盒锚点}设按约 0.5 m 重采样的给定折线顶点为 $P_i$，有效段的长度为 $l_i=\|P_{i+1}-P_i\|>0$、单位方向为 $b_i$，段首累计长度为 $s_i$。从实测位置 $p$ 到线段的最近沿程量可由一个有界的一元最小化得到：
+\begin{align}
+ u_i^*&=\operatorname{clip}\big((p-P_i)^\top b_i,0,l_i\big),&
+ m_i&=\|(p-P_i)-u_i^*b_i\|,\notag\\
+ i_*&\in\arg\min_{i\in\mathcal I_k} m_i,&
+ s_k&=\max(s_{k-1},s_{i_*}+u_{i_*}^*) .
+ \label{eq:route-station}
+\end{align}
+式中 $b_i=(P_{i+1}-P_i)/l_i$，$\mathcal I_k$ 是上一索引附近的局部线段窗口。式~\eqref{eq:route-station} 在给定折线上估计单调进度；控制反馈使用的是式~\eqref{eq:p5circlechart} 的两个截面坐标。两种计算分别回答“已到航线哪一段”和“该向哪边纠偏”。
+
+\term{折点两侧怎样得到切向和曲率}设 $S$ 为折线总长度，$h_i$ 为过渡半宽。取 $h_i=\min(1.8\ {\rm m},s_i,S-s_i)$。记 $\Delta b_i=b_i-b_{i-1}$。把切向变化均匀分布在折点两侧，重叠区间的贡献相加，平滑中心线 $c(s)$ 满足
+\begin{equation}
+ c''(s)=\sum_i \frac{\Delta b_i}{2h_i}\,
+  \mathbf 1_{(s_i-h_i,\,s_i+h_i)}(s),\qquad
+ c(0)=P_0,\quad c'(0)=b_0 .
+\end{equation}
+每个开区间上 $c''$ 为常向量。由此可直接求 $c(s+u)=c(s)+uc'(s)+u^2c''(s)/2$，其中 $s,s+u$ 须在同一段内。边界取相邻段连续的位置与一阶导数，二阶导数取所用分段的单侧值。$s$ 是输入折线的站距，平滑后 $\|c'(s)\|$ 一般不等于 1。把导数换成单位弧长导数得到
+\begin{equation}
+ a_0=c(s_k),\quad T=\frac{c'}{\|c'\|},\quad
+ \boldsymbol\kappa=\frac{(I-TT^\top)c''}{\|c'\|^2},\quad
+ \kappa=\|\boldsymbol\kappa\| .
+\end{equation}
+上述导数均在 $s=s_k$ 处取值，要求 $\|c'(s_k)\|>0$。非退化且 $\kappa>0$ 时 $N=\boldsymbol\kappa/\kappa$；当 $\kappa=0$ 时使用直线流盒。
+
+\term{引导速率与停车条件}对相邻方向 $b_i,b_{i+1}$，取 $k_i=\|b_{i+1}-b_i\|/[(l_i+l_{i+1})/2]$、$g_i=|(b_i)_z|$。在前方约 3 m 的引导窗口分别取最大值 $k_*,g_*$。令 $[x]_+=\max(0,x)$。以米、秒为单位代入配置数值，非终段引导速率为
+\begin{equation}
+ V_g=\operatorname{clip}\!\left(
+ \frac{12}{1+6[k_*-0.07]_+ +2.5[g_*-0.12]_+},\ 3,\ V_{\rm cap}\right).
+\end{equation}
+其中 $V_{\rm cap}$ 在折线偏距 $m_{i_*}>0.20$ m 时为 6 m/s，否则为 12 m/s。系数 6 在此以米计。该速率用于引导分支；已接入的恒速巡航取 12 m/s，能否执行取决于本拍限幅和净空。末段引导以终点为目标，若实际距终点 $d_f<4$ m，目标速率再受 $\sqrt{2a_g[d_f-0.22\ {\rm m}]_+}$ 限制，$a_g=20$ m/s$^2$。这项限制依据终点剩余距离，沿障碍方向的紧急停车认证另见式~\eqref{eq:stop}。
+\clearpage
+\section{限幅后的实际方向与制动余量}\label{app:execution}
+\term{速度方向如何跟随流盒}在固定锚点、恒速 $V>0$ 的巡航计算中，设 $w=w_n n+w_b B$，
+$v_\parallel=\sqrt{V^2-w_n^2-w_b^2}$，$q_d=v_d/V$。由式~\eqref{eq:p5circlepotential} 可得 $\dot\theta=\kappa(t^\top v)/D$；因此 $\dot t=\dot\theta\,n$、$\dot n=-\dot\theta\,t$。对式~\eqref{eq:p5commandspeed} 求导，得到
+\begin{equation}
+ \dot q_d=\frac{(\dot v_\parallel-\dot\theta\,w_n)t+
+ (\dot w_n+\dot\theta\,v_\parallel)n+\dot w_b B}{V},
+ \qquad \dot v_\parallel=-\frac{w_n\dot w_n+w_b\dot w_b}{v_\parallel}.
+\end{equation}
+未触及横向限幅时，$\dot w_n=-k\,n^\top v$，$\dot w_b=-k\,B^\top v$。限幅区内，若二维原请求为 $w_{0,c}=-k\eta$、$\hat w=w_{0,c}/\|w_{0,c}\|$，则饱和分量的导数为 $\lambda(I_2-\hat w\hat w^\top)\dot w_{0,c}$。这些导数按固定流盒对本拍实测速度 $v$ 求取；限幅分界处用所选一侧的导数。记 $q=v/\|v\|$；恒速方向命令用 $q_d\times\dot q_d$ 作前馈，用 $k_h(q\times q_d)$ 作纠偏，$k_h=20\ {\rm s}^{-1}$。合成角速度先按 $80/V$ 限幅，再将相对上一拍的角速度改变量限制为 $40\Delta t$（角加速度单位 rad/s$^2$）。绕所得单位转轴 $b_\omega$ 转过角度 $\delta=\|\omega\|\Delta t$ 后，
+\begin{equation}
+ q^+=q\cos\delta+(b_\omega\times q)\sin\delta+
+ b_\omega(b_\omega^\top q)(1-\cos\delta).
+\end{equation}
+零角速度时取 $q^+=q$。此式给出球面转动的等价向量表达。沿网格流线另选方向时，按本拍角预算朝候选方向转动，再对输入幅值和变化率限幅。
+\term{先预测实际速度，再确定检查长度}定义 $\operatorname{sat}_b(x)=x\min(1,b/\|x\|)$，约定零向量映到零。令 $\gamma=\Delta t/\tau=0.05$，$a_e=150$ m/s$^2$。执行模型按下式由输入 $u$ 得到下一拍实际速度：
+\begin{equation}\label{eq:p5plant}
+ v^+=\begin{cases}
+ v+\operatorname{sat}_{a_e\Delta t}\!\big(\gamma(u-v)\big),&\|u\|\ge10^{-8}\ {\rm m/s},\\
+ [\|v\|-a_e\Delta t]_+\,v/\|v\|,&\|u\|<10^{-8}\ {\rm m/s},\ \|v\|>0,\\
+ 0,&\text{零速且请求制动}.
+ \end{cases}
+\end{equation}
+正常动作须同时满足 $\|u\|\le17$ m/s、$\|u-u_{\rm prev}\|\le450\Delta t$（m/s）、$\|v^+\|\le12$ m/s 和 $\|v^+-v\|\le80\Delta t$（m/s），实现比较时另留浮点容差。$80$ m/s$^2$ 限制正常运动，$150$ m/s$^2$ 是仿真执行模型零速输入的应急减速度。净空计算用 $v^+$ 的方向和模。
+\clearpage
+\subsection{制动长度和解析转向的覆盖半径}
+\term{式~\eqref{eq:stop} 的离散解释}自速率 $v_0=\|v^+\|$ 起连续请求制动，第 $j$ 步更新后的速率为 $[v_0-ja_e\Delta t]_+$。更新后速度积分位姿，故累计位移是单调递减函数的右端点和，满足
+\begin{equation}
+ d_{\rm brake}=\Delta t\sum_{j\ge1}[v_0-ja_e\Delta t]_+
+ \ \le\ \int_0^{v_0/a_e}(v_0-a_e t)\,dt
+ =\frac{v_0^2}{2a_e}.
+\end{equation}
+加上控制器预留的两拍行程 $2v_0\Delta t$，得到需认证的 $L$。在 12 m/s 下模型每步减速 0.75 m/s，16 步降到零；纯制动的离散位移为 0.45 m，积分上界为 0.48 m，含行程余量的认证长度为 0.60 m。
+
+\term{解析转向的半径余量}令 $c$ 是初始单位航向，$b$ 是指向目标的单位切向，$b^\top c=0$。在不含对跖点的短程球冠上，立体投影的线性坐标
+\begin{equation}
+ \phi_{\rm loc}(q)=\frac{2b^\top q}{1+c^\top q}
+\end{equation}
+给出一个解析调和势：立体投影保角，二维平面上的线性函数为调和函数；从 $c$ 出发的梯度线是朝 $b$ 的大圆弧。沿该弧转向时设候选与 $c$ 的夹角为 $\delta<\pi/2$，实际限幅后速度方向与 $c$ 的夹角为 $\epsilon$。任一球冠内方向与实际方向的夹角至多为 $\min(\pi,\delta+\epsilon)$。两条长度为 $L$ 的同起点线段，其对应点的最大间距不超过末端弦长。故这条分支实际认证的半径为
+\begin{equation}\label{eq:capradius}
+ r=0.30\ {\rm m}+2L\sin\!\left(\tfrac12\min(\pi,\delta+\epsilon)\right).
+\end{equation}
+数值网格航向使用基础半径 $0.30$ m。两类候选都按实际预测速率计算 $L$。
+
+\clearpage
+\section{从四路原始深度认证连续制动通道}\label{app:depth-certificate}
+\subsection{用两个端球确定需要观察的区域}
+设 $p$ 为实测机体中心，$e$ 为限幅后速度的单位方向，$L$ 由式~\eqref{eq:stop} 给出。记 $B(x,r)$ 为闭球。整段扫掠区域是线段与球的 Minkowski 和，也等于两个端球的凸包：
+\begin{equation}\label{eq:p5capsule}
+ \mathcal C=\{p+te+b:0\le t\le L,\ \|b\|\le r\}
+ =\operatorname{conv}\!\big(B(p,r)\cup B(p+Le,r)\big).
+\end{equation}
+事实上，取 $t=\lambda L$，中心为 $(1-\lambda)p+\lambda(p+Le)$。球内偏移 $b$ 可同时加在两个端点上；反过来，两个半径 $r$ 的偏移做凸组合仍在半径 $r$ 的球内。这一等式使整段认证可以由两个端球的投影外包矩形完成。
+
+对拍摄时刻 $o$，以 $p_o$ 和偏航旋转 $R_o$ 表示观测机体的世界位姿。设相机 $i$ 在机体系中的光心为 $t_i$，相机系到机体系的旋转为 $R_i$，内参为 $K_i$。对任意世界点 $x$，
+\begin{equation}\label{eq:p5camcoordinates}
+ c_B=R_o^\top(x-p_o),\quad c=c_B-t_i,\quad c_C=R_i^{-1}c,\quad
+ (uZ,v_pZ,Z)^\top=K_i c_C .
+\end{equation}
+方向只旋转；对端球中心 $x=p,p+Le$，式~\eqref{eq:p5camcoordinates} 还扣除观测位移与光心偏移。这里 $R_o$ 将观测机体系方向转到世界系，$Z$ 是光轴深度。后续用于接触判定的端点、回波和轴向均需表达在同一个坐标系中。在理想刚体标定下 $R_i^{-1}=R_i^\top$。实现用实读逆矩阵和预计算的投影轴，故可以通过球面夹角与径距得到下列点积。对任一观测，若两个端点到观测机体中心的距离最大值加查询半径超过 4 m，则超出该观测的认证范围。
+
+\term{相切视线的界}令 $M=K_iR_i^{-1}$，$m_j^\top$、$z^\top$ 分别为 $M$ 的第 $j$ 行（横或纵）和第 3 行。定义
+\begin{equation}
+ g=\|z\|,\quad n=z/g,\quad k_j=m_j^\top z/g^2,\quad
+ a_j=(m_j-k_jz)/g,\quad d=n^\top c,\quad s_j=a_j^\top c .
+\end{equation}
+因此 $a_j^\top n=0$，球心的第 $j$ 个像素坐标为 $k_j+s_j/d$。定义 $r_e$ 为计入坐标舍入、接触容差及标定裕量后的投影查询半径。对 $d>r_e$，具有同一像素偏移 $t$ 的视线落在平面 $(a_j-t n)^\top x=0$。该平面与球相切时，球心至平面的距离恰为 $r_e$，即 $(s_j-td)^2=r_e^2(\|a_j\|^2+t^2)$。解二次方程得到
+\begin{equation}\label{eq:p5tangent}
+ D=d^2-r_e^2,\qquad
+ j_{\pm}=k_j+\frac{s_jd\pm r_e\sqrt{s_j^2+\|a_j\|^2D}}{D},
+ \qquad Z_{\pm}=g(d\pm r_e).
+\end{equation}
+$Z_-$、$Z_+$ 是端球最近和最远的光轴深度。球跨过光心平面时，有限切线窗口不能提供完整覆盖；仍需在能成像的区域内查找冲突。
+
+\clearpage
+\subsection{正向覆盖与表面否决}
+设端球横向连续区间为 $[u_-,u_+]$。实现检查半开整数像素范围 $[\lfloor u_-\rfloor,\lceil u_+\rceil+1)$，纵向同理。令 $U_i$ 包含两个窗口的逐轴最小、最大边界。在两端球都处于正深度时，线段内点在像面的投影仍落在两端投影之间：若两个端球中的点投影为 $y_0,y_1$，深度为 $Z_0,Z_1>0$，则其凸组合投影为
+\begin{equation}
+ \frac{(1-\lambda)Z_0 y_0+\lambda Z_1y_1}
+ {(1-\lambda)Z_0+\lambda Z_1},\qquad 0\le\lambda\le1 .
+\end{equation}
+这也是 $y_0,y_1$ 的凸组合。因此，矩形 $U_i$ 覆盖整条胶囊的投影，而最远光轴深度由两端球 $Z_+$ 中较大者给出。相机 $i$ 提供正向证据需同时满足
+\begin{equation}\label{eq:p5positive}
+ \begin{gathered}
+ U_i\subseteq[0,W)\times[0,H),\qquad
+ 0<Z_{\rm clip}\le\min(Z_{-,0},Z_{-,1}),\\
+ N_{\rm raw,valid}(U_i)=|U_i|>0,\qquad
+ \min_{j\in U_i} Z^{\rm raw}_{ij}>\max(Z_{+,0},Z_{+,1}).
+ \end{gathered}
+\end{equation}
+$W,H$ 为图像宽高，$Z_{\rm clip}$ 为该相机的近裁深度。完整性在裁去画面外的像素之前判定。相机至少一路独立满足式~\eqref{eq:p5positive}，才构成该帧对整条管道的正向覆盖；深度相等时，该路不产生正向证据。
+
+\term{对四台相机逐一查冲突}对像素齐次坐标 $\tilde u=(u,v_p,1)^\top$ 及其有效光轴深度 $Z$，记 $b=R_iK_i^{-1}\tilde u$，$a=R_o^\top(p-p_o)-t_i$，$e_o=R_o^\top e$。回波相对线段起点的位移为 $w=Zb-a$。求 $\|w-te_o\|^2$ 在 $t\in[0,L]$ 上的最小值：
+\begin{equation}\label{eq:p5segment}
+ h=w^\top e_o,\quad t_*=\operatorname{clip}(h,0,L),\quad
+ d_{\min}^2=\|w\|^2-2t_*h+t_*^2 .
+\end{equation}
+若轴向投影落在起点之前或终点之后，截断操作会选取最近端点，因而两个半球端部同样受到检查。给定 $Z$ 时，像素在两个像面轴上各有半格宽度。设 $e_1,e_2$ 为像面齐次坐标的前两个标准基，取
+\begin{equation}\label{eq:p5pixel}
+ h_i=\tfrac12\big(\|R_iK_i^{-1}e_1\|+\|R_iK_i^{-1}e_2\|\big)+10^{-9},
+ \qquad d_{\min}^2\le(r_q+Zh_i)^2+\delta_{\rm fp}.
+\end{equation}
+$Zh_i$ 包住像素中心至其足迹的偏移，$r_q$ 为查询半径加 $10^{-7}$ m 接触带及坐标舍入余量，$\delta_{\rm fp}$ 为平方距离的浮点裕量。式~\eqref{eq:p5segment} 在实现中用径距与方向余弦计算。包围球和像素块摘要用于筛掉不可能相交的区域；进入精查的原始深度或有效补值若满足式~\eqref{eq:p5pixel}，该帧返回疑似障碍。补值只参与否决，式~\eqref{eq:p5positive} 的放行证据来自原始有效像素。
+
+\term{当拍与历史观测}当拍输入有效、至少一路完整覆盖且四路均无冲突时，通道获得认证。当拍发现冲突或判为超范围时，直接拒绝。若结果为未知，在静态场景中可由已认证的出生净空球完整包住两个端球，或由某一历史帧对同一管道给出完整正向证据且无该帧冲突。不同帧的局部窗口不会拼成一次完整覆盖；仍无证据时，此候选无法放行。
+
+\end{document}
+

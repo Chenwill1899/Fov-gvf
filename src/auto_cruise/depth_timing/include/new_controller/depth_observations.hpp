@@ -73,6 +73,8 @@ class FrameObservationBuilder {
   bool parallel() const noexcept {return parallel_;}
   int64_t task_start_offset_ns(unsigned camera)const noexcept{return work_[camera].start_ns-dispatch_ns_;}
   int64_t task_end_offset_ns(unsigned camera)const noexcept{return work_[camera].end_ns-dispatch_ns_;}
+  int64_t post_end_offset_ns(unsigned camera)const noexcept{return parallel_?pool_.posted_ns(camera)-dispatch_ns_:0;}
+  int task_executor(unsigned camera)const noexcept{return parallel_?int(pool_.executor(camera)):-1;}
   bool boundary_lookup() const noexcept {return boundary_lookup_;}
   bool fused_scans() const noexcept {return fused_scans_;}
   bool local_field_enabled() const noexcept {return local_field_;}

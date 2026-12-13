@@ -46,8 +46,9 @@ class SphericalNavigation {
   }
 
   const NavigationOutput &angular_step(NavigationObservation &o,int64_t now,Radial position,Radial velocity,
-                                       Bearing desired_body,bool valid_goal,bool request_grid=true) {
-    return plan(o,now,position,velocity,desired_body,valid_goal,request_grid,nullptr,false);
+                                       Bearing desired_body,bool valid_goal,bool request_grid=true,
+                                       std::optional<Bearing> anchor_world=std::nullopt) {
+    return plan(o,now,position,velocity,desired_body,valid_goal,request_grid,nullptr,false,anchor_world);
   }
 
   template<class Oracle>
@@ -126,14 +127,15 @@ class SphericalNavigation {
     return std::atan2(o.observation_pose.R_WB[3],o.observation_pose.R_WB[0]);
   }
   const NavigationOutput &plan(NavigationObservation &o,int64_t now,Radial position,Radial velocity,
-                               Bearing goal,bool has_direction,bool request,const Sample *connection,bool spatial) {
+                               Bearing goal,bool has_direction,bool request,const Sample *connection,bool spatial,
+                               std::optional<Bearing> anchor_world=std::nullopt) {
     const auto &r=o.observation_pose.R_WB;
     const bool yaw_only=std::abs(r[2])+std::abs(r[5])+std::abs(r[6])+std::abs(r[7])+std::abs(r[8]-1.)<1e-10;
     NavigationState state;state.actual=o.observation_pose;state.actual_valid=o.observation_pose_valid&&
       valid(position)&&valid(velocity)&&yaw_only;state.current_simulation_ns=now;
     const double yaw=observer_yaw(o);
     const auto previous=previous_velocity_.value_or(Bearing{spherical::wrap(goal.az+yaw),goal.el});
-    const auto heading=connection?connection->heading:(velocity.r>1e-9?velocity.dir:previous);
+    const auto heading=connection?connection->heading:anchor_world.value_or(velocity.r>1e-9?velocity.dir:previous);
     const AngularIntent intent{{spherical::wrap(heading.az-yaw),heading.el},{spherical::wrap(goal.az),goal.el}};
     const DesiredMotion flags{{},speed,true,has_direction};
     out_=pipeline_.process_if(o,state,flags,false,false,[&]{return NavigationPlan{request,false,nullptr};},intent,
